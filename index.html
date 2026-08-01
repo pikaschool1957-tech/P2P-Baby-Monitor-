@@ -1,0 +1,367 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>P2P Baby Monitor & Remote Camera</title>
+  <!-- PeerJS Library CDN -->
+  <script src="https://unpkg.com/peerjs@1.5.2/dist/peerjs.min.js"></script>
+  <style>
+    body {
+      font-family: Arial, sans-serif;
+      background: #121212;
+      color: #ffffff;
+      margin: 0;
+      padding: 15px;
+      text-align: center;
+    }
+    h1 { margin-bottom: 5px; color: #4dabf7; }
+    .card {
+      background: #1e1e1e;
+      border: 1px solid #333;
+      border-radius: 10px;
+      padding: 15px;
+      max-width: 500px;
+      margin: 10px auto;
+    }
+    input {
+      padding: 10px;
+      border-radius: 5px;
+      border: 1px solid #444;
+      background: #2b2b2b;
+      color: white;
+      width: 60%;
+    }
+    button {
+      padding: 10px 15px;
+      background: #228be6;
+      color: white;
+      border: none;
+      border-radius: 5px;
+      cursor: pointer;
+      font-weight: bold;
+      margin: 5px;
+    }
+    button:hover { background: #1c7ed6; }
+    button.active { background: #40c057; }
+    #status { color: #ffd43b; font-weight: bold; margin: 10px 0; }
+    
+    /* Video Container & Controls */
+    .video-container {
+      position: relative;
+      max-width: 640px;
+      margin: 15px auto;
+      border-radius: 10px;
+      overflow: hidden;
+      background: #000;
+    }
+    video {
+      width: 100%;
+      height: auto;
+      display: block;
+      transform: scaleX(1); /* Default non-mirrored */
+    }
+    /* Night Vision CSS Filter */
+    video.night-vision {
+      filter: brightness(2.2) contrast(1.4) grayscale(0.8) sepia(1) hue-rotate(80deg);
+    }
+    
+    .overlay-controls {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 10px;
+      margin-top: 10px;
+    }
+    
+    /* Noise Meter */
+    .meter-box {
+      width: 100%;
+      background: #333;
+      height: 12px;
+      border-radius: 6px;
+      overflow: hidden;
+      margin-top: 10px;
+    }
+    #meter-bar {
+      height: 100%;
+      width: 0%;
+      background: #40c057;
+      transition: width 0.1s ease;
+    }
+    #meter-bar.alert { background: #fa5252; }
+  </style>
+</head>
+<body>
+
+  <h1>P2P Baby Monitor</h1>
+  <div id="status">Select a role to start</div>
+
+  <!-- Role Selection & Handshake -->
+  <div id="setup-card" class="card">
+    <label><strong>Fixed Room ID:</strong></label><br><br>
+    <input type="text" id="room-id" placeholder="e.g. nursery-cam-123">
+    <br><br>
+    <button onclick="startCamera()">Start as CAMERA (Baby Room)</button>
+    <button onclick="startParent()">Start as PARENT (Monitor)</button>
+  </div>
+
+  <!-- Stream & Controls View -->
+  <div id="monitor-view" style="display: none;">
+    <div class="video-container">
+      <video id="remote-video" autoplay playsinline muted></video>
+      <video id="local-video" autoplay playsinline muted style="display:none;"></video>
+    </div>
+
+    <!-- Audio Level Indicator (Camera Side) -->
+    <div id="noise-meter-card" class="card" style="display: none;">
+      <div>Room Noise Level:</div>
+      <div class="meter-box"><div id="meter-bar"></div></div>
+    </div>
+
+    <!-- Parent Control Panel -->
+    <div id="parent-controls" class="card" style="display: none;">
+      <h3>Monitor Controls</h3>
+      <div class="overlay-controls">
+        <button id="night-btn" onclick="toggleNightVision()">Night Mode: OFF</button>
+        <button id="talk-btn" onclick="toggleTalkback()">Push to Talk: OFF</button>
+      </div>
+    </div>
+  </div>
+
+<script>
+  let peer = null;
+  let dataConn = null;
+  let mediaConn = null;
+  let localStream = null;
+  let audioContext = null;
+  let wakeLock = null;
+
+  const remoteVideo = document.getElementById('remote-video');
+  const localVideo = document.getElementById('local-video');
+  const statusEl = document.getElementById('status');
+
+  // Prevent browser from sleeping when acting as Camera
+  async function requestWakeLock() {
+    try {
+      if ('wakeLock' in navigator) {
+        wakeLock = await navigator.wakeLock.request('screen');
+      }
+    } catch (err) {
+      console.log('Wake lock failed:', err);
+    }
+  }
+
+  // --- 1. CAMERA ROLE (Sender) ---
+  async function startCamera() {
+    const roomId = document.getElementById('room-id').value.trim();
+    if (!roomId) return alert('Enter a Room ID!');
+
+    statusEl.innerText = 'Requesting camera & microphone access...';
+
+    try {
+      // Get HD Video & Audio
+      localStream = await navigator.mediaDevices.getUserMedia({
+        video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: 'user' },
+        audio: true
+      });
+
+      localVideo.srcObject = localStream;
+      await requestWakeLock();
+
+      // Initialize PeerJS with the fixed Room ID
+      peer = new Peer(roomId);
+
+      peer.on('open', (id) => {
+        statusEl.innerText = `Camera active! Waiting for Parent to connect to: "${id}"`;
+        document.getElementById('setup-card').style.display = 'none';
+        document.getElementById('monitor-view').style.display = 'block';
+        document.getElementById('noise-meter-card').style.display = 'block';
+        
+        // Show local camera feed on sender
+        remoteVideo.srcObject = localStream;
+        
+        startAudioMonitoring(localStream);
+      });
+
+      // Handle connection from Parent
+      peer.on('call', (call) => {
+        mediaConn = call;
+        call.answer(localStream); // Send camera stream to parent
+
+        call.on('stream', (parentStream) => {
+          // Play parent talkback audio through camera device
+          const audioEl = new Audio();
+          audioEl.srcObject = parentStream;
+          audioEl.play();
+        });
+      });
+
+      peer.on('connection', (conn) => {
+        dataConn = conn;
+        setupDataChannel();
+      });
+
+      peer.on('error', (err) => {
+        if (err.type === 'unavailable-id') {
+          alert('Room ID in use! Choose a unique ID or join as Parent.');
+        } else {
+          alert('PeerJS Error: ' + err.message);
+        }
+      });
+
+    } catch (err) {
+      alert('Camera/Microphone access denied: ' + err.message);
+    }
+  }
+
+  // --- 2. PARENT ROLE (Receiver) ---
+  function startParent() {
+    const roomId = document.getElementById('room-id').value.trim();
+    if (!roomId) return alert('Enter the Camera Room ID!');
+
+    statusEl.innerText = 'Connecting to Camera...';
+
+    peer = new Peer(); // Random ID for parent
+
+    peer.on('open', () => {
+      // 1. Establish Data Channel
+      dataConn = peer.connect(roomId);
+      setupDataChannel();
+
+      // 2. Call Camera to receive video feed
+      // Create a blank/dummy audio stream to enable two-way talkback later
+      const canvas = document.createElement('canvas');
+      const dummyStream = canvas.captureStream();
+      
+      mediaConn = peer.call(roomId, dummyStream);
+
+      mediaConn.on('stream', (remoteStream) => {
+        statusEl.innerText = 'Connected! Monitoring live...';
+        document.getElementById('setup-card').style.display = 'none';
+        document.getElementById('monitor-view').style.display = 'block';
+        document.getElementById('parent-controls').style.display = 'block';
+
+        remoteVideo.srcObject = remoteStream;
+        remoteVideo.muted = false; // Unmute sound on parent side
+      });
+    });
+
+    peer.on('error', (err) => alert('Connection failed: ' + err.message));
+  }
+
+  // --- 3. DATA CHANNEL & COMMAND HANDLERS ---
+  function setupDataChannel() {
+    dataConn.on('data', (data) => {
+      // Handle Night Mode Toggle Command
+      if (data.type === 'toggle-night') {
+        remoteVideo.classList.toggle('night-vision', data.value);
+      }
+      
+      // Handle Cry/Noise Level Data from Camera
+      if (data.type === 'noise-level') {
+        updateNoiseMeter(data.level);
+      }
+    });
+  }
+
+  // Parent toggles Night Mode filter
+  let nightModeActive = false;
+  function toggleNightVision() {
+    nightModeActive = !nightModeActive;
+    remoteVideo.classList.toggle('night-vision', nightModeActive);
+    document.getElementById('night-btn').innerText = `Night Mode: ${nightModeActive ? 'ON' : 'OFF'}`;
+    document.getElementById('night-btn').classList.toggle('active', nightModeActive);
+
+    if (dataConn) {
+      dataConn.send({ type: 'toggle-night', value: nightModeActive });
+    }
+  }
+
+  // Parent Push-To-Talk feature
+  let talkbackActive = false;
+  let talkStream = null;
+
+  async function toggleTalkback() {
+    talkbackActive = !talkbackActive;
+    const talkBtn = document.getElementById('talk-btn');
+
+    if (talkbackActive) {
+      try {
+        talkStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        
+        // Replace media call audio track with parent's microphone
+        const audioTrack = talkStream.getAudioTracks()[0];
+        const sender = mediaConn.peerConnection.getSenders().find(s => s.track && s.track.kind === 'audio');
+        
+        if (sender) {
+          sender.replaceTrack(audioTrack);
+        } else {
+          mediaConn.peerConnection.addTrack(audioTrack, talkStream);
+        }
+
+        talkBtn.innerText = 'Push to Talk: TRANSMITTING...';
+        talkBtn.classList.add('active');
+      } catch (err) {
+        alert('Microphone access needed for Talkback: ' + err.message);
+        talkbackActive = false;
+      }
+    } else {
+      // Stop parent microphone
+      if (talkStream) {
+        talkStream.getTracks().forEach(track => track.stop());
+      }
+      talkBtn.innerText = 'Push to Talk: OFF';
+      talkBtn.classList.remove('active');
+    }
+  }
+
+  // --- 4. NOISE DETECTION & METERING ---
+  function startAudioMonitoring(stream) {
+    audioContext = new (window.AudioContext || window.webkitAudioContext)();
+    const source = audioContext.createMediaStreamSource(stream);
+    const analyser = audioContext.createAnalyser();
+    analyser.fftSize = 256;
+    source.connect(analyser);
+
+    const dataArray = new Uint8Array(analyser.frequencyBinCount);
+
+    function checkVolume() {
+      analyser.getByteFrequencyData(dataArray);
+      let sum = 0;
+      for (let i = 0; i < dataArray.length; i++) {
+        sum += dataArray[i];
+      }
+      const average = sum / dataArray.length;
+      const volumePercent = Math.min(100, Math.round((average / 128) * 100));
+
+      updateNoiseMeter(volumePercent);
+
+      // Broadcast noise levels to Parent device
+      if (dataConn && dataConn.open) {
+        dataConn.send({ type: 'noise-level', level: volumePercent });
+      }
+
+      requestAnimationFrame(checkVolume);
+    }
+
+    checkVolume();
+  }
+
+  function updateNoiseMeter(level) {
+    const bar = document.getElementById('meter-bar');
+    if (!bar) return;
+    
+    bar.style.width = level + '%';
+    
+    // Highlight red if volume spikes (e.g. baby crying)
+    if (level > 40) {
+      bar.classList.add('alert');
+    } else {
+      bar.classList.remove('alert');
+    }
+  }
+</script>
+
+</body>
+</html>
